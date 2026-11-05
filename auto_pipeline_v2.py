@@ -225,13 +225,54 @@ def analyze_folder(folder, label, log):
         log.write(msg)
         return False
 
+def analyze_c8(run_folder, log):
+    """8 個車位兩兩組合 C(8,2)：建資料 -> 合併比較 -> 逐車對 -> 沒看過的車位；結果存在 run_folder\\C8_2。"""
+    banner = f"\n{'#' * 70}\n📊 分析 [C8_2 八車位兩兩組合]  資料夾: {run_folder}\n{'#' * 70}\n"
+    print(banner, end="")
+    log.write(banner)
+    try:
+        run_script(ENV_ANALYSIS, "build_reid_c8_pairs.py", [run_folder], log)
+        c8_csv = os.path.join(run_folder, "C8_2", "reid_features_c8_2.csv")
+        if not os.path.exists(c8_csv):
+            msg = "⚠️ [C8_2] 沒有產生 reid_features_c8_2.csv，略過方法比較。\n"
+            print(msg, end="")
+            log.write(msg)
+            return False
+        run_script(ENV_ANALYSIS, "evaluate_all_methods_3groups.py", [c8_csv], log)   # 合併 (原本 f1~f5)
+    except StepFailed as e:
+        msg = f"❌ [C8_2] 分析失敗: {e}\n"
+        print(msg, end="")
+        log.write(msg)
+        return False
+
+    # 其餘分析：任何一步失敗都不影響上面的合併結果
+    extra_steps = [
+        ("evaluate_all_methods_3groups.py", ["--features", "all"]),  # 合併 (加幾何特徵)
+        ("evaluate_per_combo.py", []),                               # 28 組各自訓練
+        ("evaluate_per_combo.py", ["--pooled"]),                     # 合併訓練、逐車對報告
+        ("evaluate_per_combo.py", ["--pooled", "all"]),
+        ("evaluate_unseen_slot.py", []),                             # 沒看過的車位
+        ("evaluate_unseen_slot.py", ["--features", "all"]),
+    ]
+    for script, extra in extra_steps:
+        try:
+            run_script(ENV_ANALYSIS, script, [c8_csv] + extra, log)
+        except StepFailed as e:
+            msg = f"⚠️ [C8_2] {script} {' '.join(extra)} 失敗 (其他結果仍有效): {e}\n"
+            print(msg, end="")
+            log.write(msg)
+    return True
 
 def build_summary(run_folder, labels):
     """把各場景 (與全部合併) 的比較表整理成一張 scenario_summary.csv。"""
     rows = []
     for label in labels:
-        folder = run_folder if label == "ALL" else os.path.join(run_folder, label)
-        path = os.path.join(folder, "method_comparison_3groups.csv")
+        if label == "ALL":
+            path = os.path.join(run_folder, "method_comparison_3groups.csv")
+        elif label == "C8_2_all":
+            path = os.path.join(run_folder, "C8_2", "method_comparison_3groups_all.csv")
+        else:
+            path = os.path.join(run_folder, label, "method_comparison_3groups.csv")
         if not os.path.exists(path):
             continue
         with open(path, encoding="utf-8-sig") as f:
@@ -421,6 +462,11 @@ def main():
         if len(scenarios_with_data) >= 2:
             analysis_status["ALL"] = analyze_folder(RUN_FOLDER, "ALL (全部場景合併)", log)
             labels_done.append("ALL")
+        # ↓↓↓ 新增：8 個車位兩兩組合
+        if len(scenarios_with_data) >= 2:
+            analysis_status["C8_2"] = analyze_c8(RUN_FOLDER, log)
+            labels_done.append("C8_2")
+            labels_done.append("C8_2_all") 
 
     summary_path = build_summary(RUN_FOLDER, labels_done)
     write_run_info(RUN_FOLDER, start_ts, time.time(), results, skipped, analysis_status)
