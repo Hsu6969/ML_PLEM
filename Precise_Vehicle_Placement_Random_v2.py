@@ -14,6 +14,7 @@ import sys
 import numpy as np
 import cv2
 import faulthandler
+import map_configs as MC
 
 # ============================================================
 # 全域資料容器
@@ -29,33 +30,9 @@ BASE_FRAME = None   # ★ 本輪起始的 CARLA frame；所有 frame 都減掉�
 #   格式: (x, y, yaw)；實驗變因只有兩車位置，行人路徑四組完全相同
 # ============================================================
 DEFAULT_SCENARIO = "AB"
-SCENARIOS = {
-    "AB": {"Z": (-67.5, 2.75, 0),    "Y": (-67.5, 6.1, 0)},        # 南側同向並排
-    "CD": {"Z": (-43.5, 19.1, -90),  "Y": (-47.0, 19.1, -90)},     # 右上方，朝 -y
-    "EF": {"Z": (-33.25, -4.2, 180), "Y": (-33.25, -1.0, 180)},    # 對向，朝 -x
-    "GH": {"Z": (-51.0, -14.8, 90),  "Y": (-54.75, -14.8, 90)},    # 左下方，朝 +y
-}
-
-# ============================================================
-# ★ 固定行人路徑 (不使用 AI 控制器，改用 WalkerControl 直接走直線)
-#   - AI 控制器遇到其他行人會自動避讓、停頓數秒，這是之前「走一半停下來」的原因；
-#     直接控制則每個行人以固定速度沿固定路線走，不會互相避讓或停頓。
-#   - 三條路線在 x 方向錯開 1.2 m (互不碰撞)，並以出發延遲錯開時間。
-#   - waypoints: 依序經過的點 (x, y)；可加中間點做轉彎
-#   - delay: 錄影開始後幾秒才出發；speed: 公尺/秒
-# ============================================================
-FIXED_ROUTES = [
-    {"id": "P1", "bp": "walker.pedestrian.0001", "waypoints": [(-61.4, -10.5), (-61.4, 12.5)],
-     "speed": 1.30, "delay": 0.0},  # 由下往上
-    {"id": "P2", "bp": "walker.pedestrian.0002", "waypoints": [(-60.4, 15.0), (-60.4, -8.5)],
-     "speed": 1.20, "delay": 0.0},  # 由上往下 (方向相反的負樣本)
-    {"id": "P3", "bp": "walker.pedestrian.0003", "waypoints": [(-59.4, -10.5), (-59.4, 11.5)],
-     "speed": 1.35, "delay": 0.5},  # ★ 困難案例：與 P1 同方向、幾乎同時出發、相隔約 2 m 並排走
-]
-
-# --route-seed > 0 時，每輪對固定路線加入小幅擾動，避免多輪資料完全相同；
-# 同一個 route-seed 在四個場景產生「完全相同」的行人軌跡 (控制變因)。
-JITTER = {"lane_x": 0.1, "end_y": 0.5, "speed": 0.1, "delay": 1.0}
+# ★ 地圖、車位 (SCENARIOS)、行人路線 (FIXED_ROUTES)、擾動 (JITTER)、天氣
+#   全部移到 map_configs.py 集中管理；這裡依 --town / --scenario 讀出本輪要用的設定。
+#   Town05 的數值與原本完全相同 (已驗證 route_sets.json 30 組一致)。
 ARRIVE_DIST = 0.4      # 距離航點多近算抵達 (m)
 STUCK_SECONDS = 4.0    # 行進中連續這麼久位移 < 0.3 m 視為卡住 (已嘗試跳上台階仍失敗)
 # ★ 台階輔助：直接控制的行人「往下走台階」沒問題，但「往上跨人行道台階」常會卡住，
@@ -74,17 +51,25 @@ HANG_SECONDS = 120   # ★ 超過這麼久沒有推進模擬，就印出卡住�
 # ============================================================
 _ap = argparse.ArgumentParser(description="CARLA 雙車行人資料採集")
 _ap.add_argument("output", nargs="?", default=None, help="本輪輸出資料夾")
-_ap.add_argument("--scenario", default=None, help=f"車輛場景代號: {', '.join(SCENARIOS)}")
+_ap.add_argument("--town", default="Town05", help=f"地圖: {', '.join(MC.TOWNS)}")
+_ap.add_argument("--weather", default="Clear", help=f"天氣: {', '.join(MC.WEATHERS)}")
+_ap.add_argument("--scenario", default=None, help="車輛場景代號，例如 AB")
 _ap.add_argument("--route-seed", type=int, default=0,
                  help="行人路徑擾動種子：0 = 完全使用基準固定路徑；相同種子在各場景產生相同軌跡")
 _ap.add_argument("--sync", action="store_true", default=True, help="Synchronous mode")
 ARGS = _ap.parse_args()
 
 SCENARIO = ARGS.scenario or DEFAULT_SCENARIO
-if SCENARIO not in SCENARIOS:
-    print(f"❌ 未知的場景代號 '{SCENARIO}'，可用: {', '.join(SCENARIOS)}")
+TOWN, WEATHER = ARGS.town, ARGS.weather
+try:
+    SITE, SITE_CFG, SCN = MC.check_ready(TOWN, SCENARIO)
+    if WEATHER not in MC.WEATHERS:
+        raise ValueError(f"未知的天氣 '{WEATHER}'，可用: {', '.join(MC.WEATHERS)}")
+except ValueError as e:
+    print(f"❌ {e}")
     sys.exit(2)
-SCN = SCENARIOS[SCENARIO]
+FIXED_ROUTES = SITE_CFG["routes"]
+print(f"🗺️ 地圖 {TOWN} / 路口 {SITE} / 天氣 {WEATHER}")
 
 if ARGS.output:
     output_path_ego = ARGS.output
@@ -108,33 +93,20 @@ output_path_image_Y = os.path.join(output_path_ego, 'image_Y')
 os.makedirs(output_path_image_Z, exist_ok=True)
 os.makedirs(output_path_image_Y, exist_ok=True)
 
-town = 'Town05_Opt'
-weather = carla.WeatherParameters.ClearNoon
+town = MC.TOWNS[TOWN]["map"]          # 例如 Town05_Opt
 
 def make_fixed_routes(route_seed):
     """回傳本輪 3 位行人的路線；route_seed 相同 -> 路線完全相同 (與場景無關)。"""
-    rng = random.Random(route_seed)
-    routes = []
-    for r in FIXED_ROUTES:
-        wps = list(r["waypoints"])
-        speed, delay = r["speed"], r["delay"]
-        if route_seed > 0:
-            dx = rng.uniform(-JITTER["lane_x"], JITTER["lane_x"])          # 整條路線平移 (保持車道錯開)
-            dy0 = rng.uniform(-JITTER["end_y"], JITTER["end_y"])
-            dy1 = rng.uniform(-JITTER["end_y"], JITTER["end_y"])
-            wps = [(x + dx, y) for x, y in wps]
-            wps[0] = (wps[0][0], wps[0][1] + dy0)
-            wps[-1] = (wps[-1][0], wps[-1][1] + dy1)
-            speed = round(speed + rng.uniform(-JITTER["speed"], JITTER["speed"]), 2)
-            delay = max(0.0, round(delay + rng.uniform(-JITTER["delay"], JITTER["delay"]), 2))
-        routes.append({"id": r["id"], "bp": r["bp"], "waypoints": wps, "speed": speed, "delay": delay})
+    # 沿 y 走的路線結果與舊版完全相同；沿 x 或斜向的路線也能正確擾動
+    routes = MC.make_routes(FIXED_ROUTES, route_seed)
     print("🚶 本輪行人固定路徑:")
     for r in routes:
         path = " → ".join(f"({x:.1f},{y:.1f})" for x, y in r["waypoints"])
         print(f"   {r['id']}: {path}  speed={r['speed']} m/s  delay={r['delay']} s")
     return routes
 
-ROUTE_SET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "route_sets.json")
+# Town05 沿用原本的 route_sets.json；其他地圖/路口各自一份 route_sets\<town>_<site>.json
+ROUTE_SET_FILE = MC.route_set_path(TOWN, SITE, os.path.dirname(os.path.abspath(__file__)))
 
 def load_route_set(route_seed):
     """★ 從行人軌跡設定集 (route_sets.json) 讀取第 route_seed 組路線；
@@ -343,7 +315,9 @@ def main():
         carla_map = world.get_map()
         origin_settings = world.get_settings()
         blueprint_library = world.get_blueprint_library()
+        weather = MC.make_weather(carla, WEATHER)
         world.set_weather(weather)
+        print(f"🌦️ 天氣 {WEATHER}: {MC.weather_text(weather)}")
 
         traffic_manager = client.get_trafficmanager(8000)
         traffic_manager.set_synchronous_mode(True)
@@ -367,14 +341,24 @@ def main():
         tesla_blue.set_attribute('color', '0,0,255')
         tesla_red = blueprint_library.find('vehicle.tesla.model3')
         tesla_red.set_attribute('color', '255,0,0')
-        vehicle_Z = world.spawn_actor(tesla_blue, carla.Transform(carla.Location(x=zx, y=zy, z=0.1), carla.Rotation(yaw=zyaw)))
+        # 先試 z=0.1 (Town05 與原本相同)；路面較高的地圖 (Town02) 會自動抬到 z=0.3，車子會自己落地
+        vehicle_Z, z_used = MC.spawn_vehicle(world, tesla_blue, zx, zy, zyaw, carla)
+        if vehicle_Z is None:
+            raise RuntimeError(f"Z 車無法生成於 ({zx}, {zy}, yaw={zyaw})，請用 preview_site.py 檢查座標")
         actors_list.append(vehicle_Z)
-        vehicle_Y = world.spawn_actor(tesla_red, carla.Transform(carla.Location(x=yx, y=yy, z=0.1), carla.Rotation(yaw=yyaw)))
+        vehicle_Y, z_used_y = MC.spawn_vehicle(world, tesla_red, yx, yy, yyaw, carla)
+        if vehicle_Y is None:
+            raise RuntimeError(f"Y 車無法生成於 ({yx}, {yy}, yaw={yyaw})，請用 preview_site.py 檢查座標")
         actors_list.append(vehicle_Y)
+        if max(z_used, z_used_y) > 0.1:
+            print(f"   (路面較高：車輛生成高度 Z={z_used}、Y={z_used_y}，會自行落地)")
+        if MC.is_night(WEATHER):                     # 夜晚打開兩台車的車燈
+            MC.set_headlights(carla, [vehicle_Z, vehicle_Y])
 
         # 記錄場景標籤，之後合併資料時可分場景統計
         with open(os.path.join(output_path_ego, 'scenario.txt'), 'w', encoding='utf-8') as f:
-            f.write(f"{SCENARIO}\nZ={poses['Z']}\nY={poses['Y']}\nroute_seed={ROUTE_SEED}\n")
+            f.write(f"{SCENARIO}\nZ={poses['Z']}\nY={poses['Y']}\nroute_seed={ROUTE_SEED}\n"
+                    f"town={TOWN}\nsite={SITE}\nweather={WEATHER}\n")
 
         # === 行人：固定路徑 (四個場景共用；同一 route-seed 軌跡完全相同) ===
         routes = load_route_set(ROUTE_SEED) or make_fixed_routes(ROUTE_SEED)

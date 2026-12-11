@@ -20,12 +20,12 @@ build_reid_c8_pairs.py
     python build_reid_c8_pairs.py  D:\\CARLA_Experiments\\run_xxxx  --random 2  (每個種子隨機抽 2 組車對)
     python build_reid_c8_pairs.py  D:\\CARLA_Experiments\\run_xxxx  --only A-C,B-E  (只做指定車對)
 
-輸出 (放在第一個 run 資料夾底下的 C8_2\ 子資料夾，避免覆蓋 ALL 的比較結果)：
+輸出 (放在第一個 run 資料夾底下的 C8_2\\ 子資料夾，避免覆蓋 ALL 的比較結果)：
   reid_features_c8_2.csv      : 所有樣本對 (可直接丟給 evaluate_all_methods_3groups.py)
                                 含 f1~f5、ED/DTW/LCSS，以及車輛幾何特徵 rng_* / los_cos / off_* (見 geo_features)
   reid_c8_2_combo_summary.csv : 每種車對的樣本數 / 正負樣本 / 平均距離
 
-前提：本程式要跟 build_reid_dataset_v2.py (或 build_reid_dataset.py) 放在同一資料夾，
+前提：本程式要跟 build_reid_dataset_v2.py 放在同一資料夾，
       會直接沿用裡面的 load_track / align_pair / compute_all，確保特徵算法完全一致。
 """
 import os
@@ -54,7 +54,7 @@ RANDOM_SEED = 42
 # ------------------------------------------------------------
 def load_build_module():
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ["build_reid_dataset_v2.py", "build_reid_dataset.py"]:
+    for name in ["build_reid_dataset_v2.py"]:
         p = os.path.join(here, name)
         if os.path.exists(p):
             spec = importlib.util.spec_from_file_location("build_reid", p)
@@ -62,7 +62,7 @@ def load_build_module():
             spec.loader.exec_module(m)
             print(f"沿用特徵計算: {name}")
             return m
-    print("❌ 找不到 build_reid_dataset_v2.py / build_reid_dataset.py，請放在同一資料夾")
+    print("❌ 找不到 build_reid_dataset_v2.py，請放在同一資料夾")
     sys.exit(1)
 
 
@@ -77,6 +77,21 @@ def read_scenario(round_dir):
         if ln.startswith("route_seed="):
             seed = int(ln.split("=")[1])
     return scene, seed
+
+
+# ★ 換地圖/天氣後新增：scenario.txt 會多記 town= / site= / weather=
+#   site 不同的兩台車看的是不同路口、不同的行人，不能配對 (P1 對 P1 會被誤標成同一人)
+SLOT_SITE = {}
+SEEN_ENV = set()
+
+
+def read_meta(round_dir):
+    meta = {"town": "Town05", "site": "main", "weather": "Clear"}   # 舊資料沒寫，預設 Town05 晴天
+    for ln in open(os.path.join(round_dir, "scenario.txt"), encoding="utf-8").read().splitlines():
+        k, _, v = ln.partition("=")
+        if k in meta and v:
+            meta[k] = v.strip()
+    return meta
 
 
 def read_ego(csv_path):
@@ -148,7 +163,13 @@ def collect_tracks(run_folders, build):
                 continue
             for f in glob.glob(os.path.join(plem, "inference_GPS_*.csv")):
                 car_id, ped_id = build.parse_filename(os.path.basename(f))
-                slot = SLOT_NAME.get((scene, car_letter(car_id)))
+                cl = car_letter(car_id)
+                # Town05 沿用 SLOT_NAME；其他地圖直接用場景代號的字母 (第 1 個 = Z 車，第 2 個 = Y 車)
+                slot = SLOT_NAME.get((scene, cl)) or (scene[0] if cl == "Z" else scene[1] if cl == "Y" else None)
+                if slot is not None:
+                    meta = read_meta(rd)
+                    SLOT_SITE[slot] = (meta["town"], meta["site"])
+                    SEEN_ENV.add((meta["town"], meta["weather"]))
                 if slot is None:
                     print(f"⚠️ 無法對應車位: 場景 {scene} 車 {car_id} ({f})")
                     continue
@@ -172,8 +193,12 @@ def main(run_folders, mode="all", n_random=None, only=None):
         print("❌ 找不到含 scenario.txt (route_seed) 與 inference_feedback_PLEM 的輪次")
         return
 
-    all_slots = sorted(set(SLOT_NAME.values()))
-    all_combos = list(combinations(all_slots, 2))          # 28 組
+    if len(SEEN_ENV) > 1:
+        print(f"⚠️ 這些 run 資料夾混了不同的地圖/天氣 {sorted(SEEN_ENV)}；"
+              "同一種子同一車位只會保留先找到的那輪，建議每種天氣分開分析")
+    all_slots = sorted({s for d in tracks.values() for s in d})
+    # 只配同一路口的兩台車 (Town05 八台車都看同一條斑馬線 → 仍是 28 組)
+    all_combos = [c for c in combinations(all_slots, 2) if SLOT_SITE.get(c[0]) == SLOT_SITE.get(c[1])]
     if only:
         all_combos = [tuple(sorted(c.split("-"))) for c in only]
 

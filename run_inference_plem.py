@@ -54,10 +54,14 @@ def run_plem_inference(input_folder, output_folder, base_dir):
     # ==========================================
     # 1. 載入模型與正規化工具 (Scaler)
     # ==========================================
+    # 模型與 Scaler 優先用本專案 model\ 資料夾內的檔案 (與 D:/machine_learning 的版本相同)，
+    # 找不到時才退回原本的 D:/machine_learning
     model_file_name = "model_20240716154220.h5"
-    feedback_PLEM_model_path = r"D:/machine_learning/" + model_file_name
-    speed_scaler_path = "D://machine_learning/0716_speed_minMaxScaler.save"
-    area_scaler_path = "D://machine_learning/0716_area_minMaxScaler.save"
+    repo_model_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model")
+    model_dir = repo_model_dir if os.path.exists(os.path.join(repo_model_dir, model_file_name)) else r"D:/machine_learning"
+    feedback_PLEM_model_path = os.path.join(model_dir, model_file_name)
+    speed_scaler_path = os.path.join(model_dir, "0716_speed_minMaxScaler.save")
+    area_scaler_path = os.path.join(model_dir, "0716_area_minMaxScaler.save")
 
     print("🧠 正在載入 Feedback PLEM 模型與 Scaler...")
     
@@ -78,7 +82,7 @@ def run_plem_inference(input_folder, output_folder, base_dir):
         area_scaler = joblib.load(area_scaler_path)
     except Exception as e:
         print(f"❌ 模型或 Scaler 載入失敗，請確認路徑: {e}")
-        return
+        sys.exit(1)   # 讓 auto_pipeline 判定本輪失敗，而不是當作成功繼續往下跑
 
     # ==========================================
     # 2. 開始批次處理資料

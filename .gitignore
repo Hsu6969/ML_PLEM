@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.vscode/
+preview/
+_backup_*/
+reid_models_tuned/

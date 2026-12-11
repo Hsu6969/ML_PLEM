@@ -59,7 +59,7 @@ def main(root):
     print("=" * 66)
 
     if not files:
-        print("❌ 找不到任何 reid_features.csv，請確認先跑過 build_reid_dataset.py。")
+        print("❌ 找不到任何 reid_features.csv，請確認先跑過 build_reid_dataset_v2.py。")
         return
 
     print(f"找到 {len(files)} 個 reid_features.csv\n")

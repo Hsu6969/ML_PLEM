@@ -1,5 +1,5 @@
 """
-build_reid_dataset.py  (擴充版：ML 特徵 f1~f5 + 傳統方法 ED / DTW / LCSS)
+build_reid_dataset_v2.py  (擴充版：ML 特徵 f1~f5 + 傳統方法 ED / DTW / LCSS)
 =======================================================================
 把 PLEM 推估出的行人軌跡兩兩配對、時間對齊後，同時算出：
   - 機器學習法要用的 5 維特徵 f1~f5
@@ -7,7 +7,7 @@ build_reid_dataset.py  (擴充版：ML 特徵 f1~f5 + 傳統方法 ED / DTW / LC
 輸出成含 label 的 reid_features.csv，供之後「ML vs 傳統方法」比較。
 
 用法：
-    python build_reid_dataset.py  D:\CARLA_Experiments\20260324_004349
+    python build_reid_dataset_v2.py  D:\CARLA_Experiments\20260324_004349
 """
 
 import os

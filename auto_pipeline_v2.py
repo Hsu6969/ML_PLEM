@@ -3,6 +3,9 @@ import os
 import sys
 import time
 import csv
+import re
+import shutil
+import map_configs as MC
 
 # ==================================================================
 # ★ 基本設定
@@ -28,13 +31,33 @@ SCENARIO_ROUNDS = {
 }
 SEED_OFFSET = {}   # 不接續時保持空的，每個場景都從第 1 組開始
 
+# ★ 地圖 × 天氣 (定義在 map_configs.py)：依序執行，每一組各自一個 run 資料夾、各自做 C8_2 分析
+#   - 同一個 run 資料夾不可混不同天氣/地圖 (C8 以「種子 + 車位」辨認軌跡，混在一起會互相覆蓋)
+#   - 場景代號自動取 map_configs 中該地圖已填好的場景；SCENARIO_ROUNDS 只在 Town05 沿用上面的設定
+#   - 想只跑原本的實驗：EXPERIMENTS = [("Town05", "Clear")]
+EXPERIMENTS = [
+    ("Town05", "Clear"),
+    ("Town05", "HardRain"),
+    ("Town05", "Fog"),
+    ("Town05", "Night"),
+]
+# 已完成的天氣實驗 (2026-11-19~20)：
+#   ("Town05", "Clear"), ("Town05", "HardRain"), ("Town05", "Fog"), ("Town05", "Night")
+ROUNDS_PER_SCENARIO = 20          # 其他地圖每個場景跑幾輪
+
+# ★ 接續中斷的實驗：填入上次的 run 資料夾，已完成的輪次 (有 reid_features.csv) 不重跑，
+#   種子自動從下一組接續；沒跑完的輪次資料夾會移到 <run>\_incomplete\ 避免分析時混入。
+#   只會套用在資料夾名稱符合的 (地圖, 天氣)；不接續時設為 None。
+RESUME_FOLDER = None  # 跑完後改回 None；例如 r"D:\CARLA_Experiments\run_20261120_234850_Town02_Clear"
+TOWN05_ROUNDS = dict(SCENARIO_ROUNDS)
+
 # True ：場景交錯跑 ，中途 CARLA 掛掉時每個場景都已有資料
 # False：一個場景跑完再跑下一個
 INTERLEAVE = True
 
 # ★ CARLA 自動重啟 (解決跑到一半 CARLA 崩潰、之後每輪都 time-out 的問題)
 CARLA_EXE = r"D:\CARLA_0.9.15\WindowsNoEditor\CarlaUE4.exe"   # ← 改成你的 CarlaUE4.exe 完整路徑
-CARLA_ARGS = []               # 例如 ["-RenderOffScreen"]：不開畫面，可明顯減輕 GPU 負擔
+CARLA_ARGS = ["-RenderOffScreen"]   # 不開 CARLA 視窗畫面 (相機影像不變)，減輕 GPU 負擔、降低 GPU 當機 (DXGI_ERROR_DEVICE_HUNG)；想看畫面改回 []
 CARLA_STARTUP_TIMEOUT = 180   # 重啟後最多等幾秒讓 CARLA 就緒
 RESTART_EVERY = 8             # 每跑幾輪就主動重啟一次 CARLA，避免記憶體累積 (0 = 不主動重啟)
 MAX_CARLA_RETRY = 2           # 同一輪因 CARLA 掛掉，重啟後最多重試幾次
@@ -190,14 +213,15 @@ def restart_carla(reason):
     return False
 
 
-def build_schedule():
-    """依 SCENARIO_ROUNDS 排出執行順序。"""
+def build_schedule(rounds=None):
+    """依 SCENARIO_ROUNDS (或指定的剩餘輪數) 排出執行順序。"""
+    rounds = dict(SCENARIO_ROUNDS if rounds is None else rounds)
     if not INTERLEAVE:
-        return [sc for sc, n in SCENARIO_ROUNDS.items() for _ in range(n)]
-    remaining = dict(SCENARIO_ROUNDS)
+        return [sc for sc, n in rounds.items() for _ in range(n)]
+    remaining = dict(rounds)
     schedule = []
     while any(v > 0 for v in remaining.values()):
-        for sc in SCENARIO_ROUNDS:
+        for sc in rounds:
             if remaining[sc] > 0:
                 schedule.append(sc)
                 remaining[sc] -= 1
@@ -333,22 +357,61 @@ def write_run_info(run_folder, start_ts, end_ts, results, skipped, analysis_stat
     return path
 
 
-def main():
+def main(town="Town05", weather="Clear"):
+    global SCENARIO_ROUNDS
+    ready = MC.scenarios_of(town)
+    if town == "Town05":
+        SCENARIO_ROUNDS = {sc: n for sc, n in TOWN05_ROUNDS.items() if sc in ready}
+    else:
+        SCENARIO_ROUNDS = {sc: ROUNDS_PER_SCENARIO for sc in ready}
+    if not SCENARIO_ROUNDS:
+        print(f"⛔ {town} 沒有可採集的場景 (map_configs.py 的座標/行人路線尚未填完)，略過 {town}/{weather}")
+        return
     start_ts = time.time()
     run_stamp = time.strftime("%Y%m%d_%H%M%S")
-    RUN_FOLDER = os.path.join(EXPERIMENT_ROOT, f"run_{run_stamp}")
+    resume = (RESUME_FOLDER if RESUME_FOLDER and os.path.isdir(RESUME_FOLDER)
+              and os.path.basename(os.path.normpath(RESUME_FOLDER)).endswith(f"_{town}_{weather}") else None)
+    RUN_FOLDER = resume or os.path.join(EXPERIMENT_ROOT, f"run_{run_stamp}_{town}_{weather}")
+    print(f"\n{'█' * 70}\n🗺️ 地圖 {town}   🌦️ 天氣 {weather}\n{'█' * 70}")
     os.makedirs(RUN_FOLDER, exist_ok=True)
 
     print("🔧 檢查 conda 環境...")
     if not check_envs():
         sys.exit(1)
 
-    schedule = build_schedule()
-    print(f"🎬 [全自動化管線啟動] 共 {len(schedule)} 輪："
-          + "、".join(f"{sc} {n} 輪" for sc, n in SCENARIO_ROUNDS.items()))
-    print(f"📁 本次實驗資料夾: {RUN_FOLDER}")
-
     results = {sc: {"ok": [], "fail": []} for sc in SCENARIO_ROUNDS}
+    if resume:
+        print(f"⏯️ 接續資料夾: {RUN_FOLDER}")
+        for sc in SCENARIO_ROUNDS:
+            sc_dir = os.path.join(RUN_FOLDER, sc)
+            if not os.path.isdir(sc_dir):
+                continue
+            done, seeds = [], []
+            for name in sorted(os.listdir(sc_dir)):
+                rd = os.path.join(sc_dir, name)
+                if not os.path.isdir(rd):
+                    continue
+                if os.path.exists(os.path.join(rd, "reid_features.csv")):
+                    done.append(name)
+                    try:
+                        txt = open(os.path.join(rd, "scenario.txt"), encoding="utf-8").read()
+                        seeds.append(int(re.search(r"route_seed=(\d+)", txt).group(1)))
+                    except Exception:
+                        pass
+                else:      # 沒跑完的輪次：移開，避免和重跑的同一組種子重複
+                    dst = os.path.join(RUN_FOLDER, "_incomplete", sc, name)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.move(rd, dst)
+                    print(f"   移開未完成的輪次: {sc}\\{name} → _incomplete")
+            results[sc]["ok"] = done
+            expect = list(range(SEED_OFFSET.get(sc, 0) + 1, SEED_OFFSET.get(sc, 0) + len(done) + 1))
+            print(f"   {sc}: 已完成 {len(done)} 輪 (種子 {min(seeds) if seeds else '-'}~{max(seeds) if seeds else '-'})"
+                  + ("" if sorted(seeds) == expect else f"  ⚠️ 種子不連續: {sorted(seeds)}"))
+    remaining = {sc: max(0, n - len(results[sc]["ok"])) for sc, n in SCENARIO_ROUNDS.items()}
+    schedule = build_schedule(remaining)
+    print(f"🎬 [全自動化管線啟動] 共 {len(schedule)} 輪："
+          + "、".join(f"{sc} {n} 輪" for sc, n in remaining.items()))
+    print(f"📁 本次實驗資料夾: {RUN_FOLDER}")
     consecutive_fail = {sc: 0 for sc in SCENARIO_ROUNDS}
     skipped = set()
 
@@ -405,7 +468,8 @@ def main():
                 #   失敗重試沿用同一個 seed，確保各場景成功的輪次一一對應
                 route_seed = SEED_OFFSET.get(sc, 0) + len(results[sc]["ok"]) + 1
                 run_script(ENV_CARLA, COLLECT_SCRIPT,
-                ["--scenario", sc, "--route-seed", str(route_seed), EXPERIMENT_FOLDER])
+                ["--town", town, "--weather", weather,
+                 "--scenario", sc, "--route-seed", str(route_seed), EXPERIMENT_FOLDER])
                 # 2~11. 後處理
                 for env_name, script_name in POST_STEPS:
                     run_script(env_name, script_name, [EXPERIMENT_FOLDER])
@@ -469,7 +533,9 @@ def main():
             labels_done.append("C8_2_all") 
 
     summary_path = build_summary(RUN_FOLDER, labels_done)
-    write_run_info(RUN_FOLDER, start_ts, time.time(), results, skipped, analysis_status)
+    info_path = write_run_info(RUN_FOLDER, start_ts, time.time(), results, skipped, analysis_status)
+    with open(info_path, "a", encoding="utf-8") as f:
+        f.write(f"\n地圖: {town}   天氣: {weather}\n")
 
     print(f"\n{'=' * 70}")
     print("🎉 全部結束！")
@@ -487,4 +553,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    for _town, _weather in EXPERIMENTS:
+        main(_town, _weather)
